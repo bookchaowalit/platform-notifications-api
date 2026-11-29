@@ -694,6 +694,9 @@ def deliver(
         except RuntimeError as exc:
             _report_once("send_failed", exc)
             if sent:  # part of a long review went out: resending would repeat it
+                counts["errors"] += (
+                    1  # recorded as delivered, but the reader got it cut short
+                )
                 _log(
                     "partial_send",
                     notification_id=entries[0]["id"],
@@ -837,6 +840,19 @@ def _finish(env: Any, dry_run: bool, code: int, failed: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except SystemExit:
+        raise
+    except Exception:
+        # Anything the steps do not catch (a 200 with a non-JSON body, a bug): report the run as
+        # failed, then raise as before so the exit code and traceback stay the same.
+        if "--dry-run" not in (argv if argv is not None else sys.argv[1:]):
+            heartbeat(os.environ, False, {"failed": ["crash"]})
+        raise
+
+
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="notifications-dispatch", description=__doc__.splitlines()[0]
     )

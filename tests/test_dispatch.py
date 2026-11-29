@@ -561,3 +561,46 @@ def test_failed_parts_lists_every_known_failure():
         "morning",
     ]
     assert dispatch._failed_parts(0, 0, 0, object(), False) == []
+
+
+def test_main_crash_sends_failed_heartbeat_and_reraises(monkeypatch):
+    import pytest
+
+    rec = _Recorder()
+    monkeypatch.setattr(dispatch, "_post", rec)
+    for key, value in MONITOR.items():
+        monkeypatch.setenv(key, value)
+
+    def boom(argv):
+        raise ValueError("not json")
+
+    monkeypatch.setattr(dispatch, "_main", boom)
+    with pytest.raises(ValueError, match="not json"):
+        dispatch.main([])
+    with pytest.raises(ValueError, match="not json"):
+        dispatch.main(["--dry-run"])
+    assert [c[2] for c in rec.calls] == [{"ok": False, "failed": ["crash"]}]
+
+
+def test_partial_send_counts_as_an_error():
+    notes = FakeNotes([])
+    notes.entries.append(
+        {
+            "id": 1,
+            "notification_type": "engagement_review",
+            "title": "Review",
+            "message": "y" * 9000,
+            "delivered_at": None,
+            "delivery_attempts": 0,
+        }
+    )
+    calls = []
+
+    def send(text):
+        calls.append(text)
+        if len(calls) > 1:
+            raise RuntimeError("telegram 400")
+
+    counts = dispatch.deliver(notes, send, NOON, dry_run=False, clock=lambda: NOON)
+    assert counts["errors"] == 1
+    assert len(calls) == 2  # the first part went out and is not resent
