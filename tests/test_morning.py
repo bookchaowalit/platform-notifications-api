@@ -362,3 +362,17 @@ def test_the_digest_gives_up_for_the_day_after_three_failed_sends():
             morning_due=True,
         )
     assert not m.due(notes, local)
+    assert m.gave_up(
+        notes, local
+    )  # not due, yet not done: the heartbeat must keep saying so
+    assert not m.gave_up(notes, EARLY.astimezone(dispatch.BANGKOK))
+
+
+def test_gave_up_is_false_when_the_digest_went_out_or_has_tries_left():
+    notes = Notes([])
+    m = morning.Morning(status=lambda: UP)
+    local = MORNING.astimezone(dispatch.BANGKOK)
+    assert not m.gave_up(notes, local)
+    sent = []
+    run(notes, sent, MORNING, m)
+    assert not m.gave_up(notes, local)

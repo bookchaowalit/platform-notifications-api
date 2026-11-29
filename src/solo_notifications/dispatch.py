@@ -912,6 +912,10 @@ def _main(argv: list[str] | None = None) -> int:
     if morning is not None and send is not None and not quiet(now) and not args.dry_run:
         try:
             morning_due = morning.due(notes, now.astimezone(BANGKOK))
+            # Out of tries today: nothing to send, but a clean run must not read as recovered.
+            morning_failed = not morning_due and morning.gave_up(
+                notes, now.astimezone(BANGKOK)
+            )
         except Exception as exc:  # noqa: BLE001 - a failed lookup only postpones the digest
             capture(exc)
             morning_failed = True

@@ -297,6 +297,15 @@ class Morning:
             return False
         return notes.lookup(failed_key(day, MAX_TRIES)) is None
 
+    def gave_up(self, notes: Any, local_now: datetime) -> bool:
+        """Today's digest used all MAX_TRIES sends and none went out: not due, but not done either."""
+        if local_now.hour < self.hour:
+            return False
+        day = local_now.date()
+        if notes.lookup(state_key(day)) is not None:
+            return False
+        return notes.lookup(failed_key(day, MAX_TRIES)) is not None
+
     def mark_failed(self, notes: Any, local_now: datetime) -> None:
         """Record one failed send today; after MAX_TRIES the digest waits for tomorrow."""
         day = local_now.date()
