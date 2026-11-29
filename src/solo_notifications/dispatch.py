@@ -807,6 +807,8 @@ def heartbeat(env: Any, ok: bool, detail: dict[str, Any]) -> None:
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
+                # The edge WAF scanner rule answers 403 to the default Python-urllib agent.
+                "User-Agent": "solo-notifications-dispatcher",
             },
             method="POST",
         )

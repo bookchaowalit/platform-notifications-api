@@ -604,3 +604,24 @@ def test_partial_send_counts_as_an_error():
     counts = dispatch.deliver(notes, send, NOON, dry_run=False, clock=lambda: NOON)
     assert counts["errors"] == 1
     assert len(calls) == 2  # the first part went out and is not resent
+
+
+def test_heartbeat_sends_its_own_user_agent(monkeypatch):
+    agents = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def post(request, timeout):
+        agents.append(request.get_header("User-agent"))
+        return _Resp()
+
+    monkeypatch.setattr(dispatch, "_post", post)
+    dispatch._finish(MONITOR, False, 0, [])
+    assert agents == [
+        "solo-notifications-dispatcher"
+    ]  # Python-urllib gets 403 at the edge
