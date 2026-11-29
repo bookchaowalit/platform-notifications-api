@@ -166,3 +166,10 @@ OWNER_ACTIONS = {
     "notifications.notification:read",
     "notifications.notification:write",
 }
+
+
+@pytest.fixture(autouse=True)
+def _no_live_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A shell with the real MONITOR_URL / HEARTBEAT_TOKEN must never post test runs to the live Worker.
+    monkeypatch.delenv("MONITOR_URL", raising=False)
+    monkeypatch.delenv("HEARTBEAT_TOKEN", raising=False)

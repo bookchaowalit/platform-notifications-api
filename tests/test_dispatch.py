@@ -459,7 +459,7 @@ MONITOR = {"MONITOR_URL": "https://monitor.test/", "HEARTBEAT_TOKEN": "hb"}
 
 def test_heartbeat_reports_ok_and_failed_parts(monkeypatch):
     rec = _Recorder()
-    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    monkeypatch.setattr(dispatch, "_post", rec)
     assert dispatch._finish(MONITOR, False, 0, []) == 0
     assert dispatch._finish(MONITOR, False, 1, ["rules", "telegram"]) == 1
     assert rec.calls == [
@@ -478,14 +478,14 @@ def test_heartbeat_reports_ok_and_failed_parts(monkeypatch):
 
 def test_heartbeat_fails_when_exit_is_zero_but_a_part_is_missing(monkeypatch):
     rec = _Recorder()
-    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    monkeypatch.setattr(dispatch, "_post", rec)
     dispatch._finish(MONITOR, False, 0, ["telegram"])
     assert rec.calls[0][2] == {"ok": False, "failed": ["telegram"]}
 
 
 def test_heartbeat_skipped_on_dry_run_or_without_config(monkeypatch):
     rec = _Recorder()
-    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    monkeypatch.setattr(dispatch, "_post", rec)
     dispatch._finish(MONITOR, True, 0, [])
     dispatch._finish({}, False, 0, [])
     dispatch._finish({"MONITOR_URL": "https://monitor.test"}, False, 0, [])
@@ -493,14 +493,14 @@ def test_heartbeat_skipped_on_dry_run_or_without_config(monkeypatch):
 
 
 def test_heartbeat_network_error_keeps_exit_code(monkeypatch, capsys):
-    monkeypatch.setattr(dispatch.urllib.request, "urlopen", _Recorder(fail=True))
+    monkeypatch.setattr(dispatch, "_post", _Recorder(fail=True))
     assert dispatch._finish(MONITOR, False, 0, []) == 0
     assert "heartbeat_failed" in capsys.readouterr().err
 
 
 def test_main_missing_config_sends_failed_heartbeat(monkeypatch):
     rec = _Recorder()
-    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    monkeypatch.setattr(dispatch, "_post", rec)
     for key in (
         "EMPIRE_TASKS_API",
         "EMPIRE_NOTIFICATIONS_API",
@@ -511,3 +511,53 @@ def test_main_missing_config_sends_failed_heartbeat(monkeypatch):
         monkeypatch.setenv(key, value)
     assert dispatch.main([]) == 2
     assert rec.calls[0][2] == {"ok": False, "failed": ["config"]}
+
+
+def test_heartbeat_refuses_plain_http_and_survives_bad_urls(monkeypatch, capsys):
+    rec = _Recorder()
+    monkeypatch.setattr(dispatch, "_post", rec)
+    http = {"MONITOR_URL": "http://monitor.test", "HEARTBEAT_TOKEN": "hb"}
+    no_scheme = {"MONITOR_URL": "monitor.test", "HEARTBEAT_TOKEN": "hb"}
+    assert dispatch._finish(http, False, 2, ["config"]) == 2
+    assert dispatch._finish(no_scheme, False, 2, ["config"]) == 2
+    assert rec.calls == []
+    assert "heartbeat_refused" in capsys.readouterr().err
+
+
+def test_heartbeat_never_follows_redirects():
+    import urllib.request
+
+    handler = dispatch._NoRedirect()
+    req = urllib.request.Request("https://monitor.test/heartbeat/x")
+    assert (
+        handler.redirect_request(req, None, 302, "Found", {}, "https://evil.test/")
+        is None
+    )
+
+
+def test_main_unusable_config_sends_failed_heartbeat_and_still_exits(monkeypatch):
+    import pytest
+
+    rec = _Recorder()
+    monkeypatch.setattr(dispatch, "_post", rec)
+    monkeypatch.setenv(
+        "EMPIRE_TASKS_API", "http://tasks.example"
+    )  # not https: Http refuses it
+    monkeypatch.setenv("EMPIRE_NOTIFICATIONS_API", "https://notes.example")
+    monkeypatch.setenv("NOTIFICATIONS_DISPATCH_TOKEN", "t")
+    for key, value in MONITOR.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(SystemExit):
+        dispatch.main([])
+    assert rec.calls[0][2] == {"ok": False, "failed": ["config"]}
+
+
+def test_failed_parts_lists_every_known_failure():
+    assert dispatch._failed_parts(1, True, 1, None, True) == [
+        "rules",
+        "delivery",
+        "tibo_reset",
+        "telegram",
+        "morning",
+    ]
+    assert dispatch._failed_parts(0, 0, 0, object(), False) == []

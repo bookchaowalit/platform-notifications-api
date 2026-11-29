@@ -31,7 +31,7 @@ Environment: ``EMPIRE_TASKS_API``, ``EMPIRE_NOTIFICATIONS_API``,
 With ``MONITOR_URL`` + ``HEARTBEAT_TOKEN`` every run that is not a dry run
 reports heartbeat ``notifications-dispatcher`` to the uptime Worker, which
 alerts when runs stop or fail (``failed`` lists the parts: config, rules,
-delivery, telegram, tibo_reset). A heartbeat that cannot be sent is logged
+delivery, telegram, tibo_reset, morning). A heartbeat that cannot be sent is logged
 and never changes the exit code.
 """
 
@@ -785,24 +785,49 @@ def _send_morning(
 HEARTBEAT_JOB = "notifications-dispatcher"
 
 
+def _post(request: urllib.request.Request, timeout: float) -> Any:
+    # No redirects: a 3xx must never carry the heartbeat token to another host.
+    return urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout)
+
+
 def heartbeat(env: Any, ok: bool, detail: dict[str, Any]) -> None:
     url, token = env.get("MONITOR_URL"), env.get("HEARTBEAT_TOKEN")
     if not url or not token:
         return
-    request = urllib.request.Request(
-        f"{url.rstrip('/')}/heartbeat/{HEARTBEAT_JOB}",
-        data=json.dumps({"ok": ok, **detail}).encode(),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=15):
+        if urllib.parse.urlsplit(url).scheme != "https":
+            _log("heartbeat_refused", reason="MONITOR_URL must be https")
+            return
+        request = urllib.request.Request(
+            f"{url.rstrip('/')}/heartbeat/{HEARTBEAT_JOB}",
+            data=json.dumps({"ok": ok, **detail}).encode(),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with _post(request, 15):
             pass
-    except (OSError, ValueError) as exc:  # HTTPError and URLError are OSError
+    except Exception as exc:  # noqa: BLE001 - a lost heartbeat never changes the run's outcome
         _log("heartbeat_failed", error=type(exc).__name__)
+
+
+def _failed_parts(
+    rules: Any, delivery: Any, tibo: Any, send: Any, morning: bool
+) -> list[str]:
+    return [
+        part
+        for part, bad in (
+            ("rules", rules),
+            ("delivery", delivery),
+            ("tibo_reset", tibo),
+            # Without a sender nothing is ever delivered: silent, so it must alert.
+            ("telegram", send is None),
+            ("morning", morning),
+        )
+        if bad
+    ]
 
 
 def _finish(env: Any, dry_run: bool, code: int, failed: list[str]) -> int:
@@ -843,21 +868,29 @@ def main(argv: list[str] | None = None) -> int:
         )
         return _finish(env, args.dry_run, 2, ["config"])
     token = env["NOTIFICATIONS_DISPATCH_TOKEN"]
-    tasks = Tasks(Http(env["EMPIRE_TASKS_API"], token))
-    notes = Notifications(Http(env["EMPIRE_NOTIFICATIONS_API"], token))
-    send = (
-        telegram_sender(env["TELEGRAM_BOT_TOKEN"], env["TELEGRAM_CHAT_ID"])
-        if env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID")
-        else None
-    )
+    try:
+        tasks = Tasks(Http(env["EMPIRE_TASKS_API"], token))
+        notes = Notifications(Http(env["EMPIRE_NOTIFICATIONS_API"], token))
+        send = (
+            telegram_sender(env["TELEGRAM_BOT_TOKEN"], env["TELEGRAM_CHAT_ID"])
+            if env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID")
+            else None
+        )
+        morning = Morning.from_env(env)
+    except (
+        SystemExit
+    ):  # set but unusable (http URL, malformed token): report, then exit as before
+        _finish(env, args.dry_run, 2, ["config"])
+        raise
     now = datetime.now(UTC)
-    morning = Morning.from_env(env)
     morning_due = False
+    morning_failed = False
     if morning is not None and send is not None and not quiet(now) and not args.dry_run:
         try:
             morning_due = morning.due(notes, now.astimezone(BANGKOK))
         except Exception as exc:  # noqa: BLE001 - a failed lookup only postpones the digest
             capture(exc)
+            morning_failed = True
             _log("morning_lookup_failed", error=type(exc).__name__)
     rules = {"rules": 0, "matched": 0, "queued": 0, "errors": 0}
     monitor = {"enabled": False, "matched": 0, "queued": 0, "errors": 0}
@@ -901,7 +934,14 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         )
-        return _finish(env, args.dry_run, 1, ["delivery"])
+        return _finish(
+            env,
+            args.dry_run,
+            1,
+            _failed_parts(
+                rules["errors"], True, monitor["errors"], send, morning_failed
+            ),
+        )
     print(
         json.dumps(
             {
@@ -917,17 +957,13 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
     )
-    failed = [
-        part
-        for part, bad in (
-            ("rules", rules["errors"]),
-            ("delivery", delivery["failed"] or delivery["errors"]),
-            ("tibo_reset", monitor["errors"]),
-            # Without a sender nothing is ever delivered: silent, so it must alert.
-            ("telegram", send is None),
-        )
-        if bad
-    ]
+    failed = _failed_parts(
+        rules["errors"],
+        delivery["failed"] or delivery["errors"],
+        monitor["errors"],
+        send,
+        morning_failed,
+    )
     code = (
         1
         if delivery["failed"]
