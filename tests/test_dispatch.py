@@ -579,6 +579,10 @@ def test_main_crash_sends_failed_heartbeat_and_reraises(monkeypatch):
         dispatch.main([])
     with pytest.raises(ValueError, match="not json"):
         dispatch.main(["--dry-run"])
+    with pytest.raises(ValueError, match="not json"):
+        dispatch.main(
+            ["--dry"]
+        )  # argparse accepts the abbreviation, so must the crash path
     assert [c[2] for c in rec.calls] == [{"ok": False, "failed": ["crash"]}]
 
 

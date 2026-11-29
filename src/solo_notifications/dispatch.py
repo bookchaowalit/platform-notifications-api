@@ -849,12 +849,14 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         # Anything the steps do not catch (a 200 with a non-JSON body, a bug): report the run as
         # failed, then raise as before so the exit code and traceback stay the same.
-        if "--dry-run" not in (argv if argv is not None else sys.argv[1:]):
+        if (
+            not _parser().parse_known_args(argv)[0].dry_run
+        ):  # same reading as _main (--dry too)
             heartbeat(os.environ, False, {"failed": ["crash"]})
         raise
 
 
-def _main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="notifications-dispatch", description=__doc__.splitlines()[0]
     )
@@ -863,7 +865,11 @@ def _main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="evaluate only: queue nothing, send nothing",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
     env = os.environ
     missing = [
         k
