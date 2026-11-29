@@ -28,6 +28,11 @@ retries) may be sent again on the next run, never silently dropped.
 Environment: ``EMPIRE_TASKS_API``, ``EMPIRE_NOTIFICATIONS_API``,
 ``NOTIFICATIONS_DISPATCH_TOKEN`` (reminder-worker), and for delivery
 ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID``. Nothing secret is printed.
+With ``MONITOR_URL`` + ``HEARTBEAT_TOKEN`` every run that is not a dry run
+reports heartbeat ``notifications-dispatcher`` to the uptime Worker, which
+alerts when runs stop or fail (``failed`` lists the parts: config, rules,
+delivery, telegram, tibo_reset). A heartbeat that cannot be sent is logged
+and never changes the exit code.
 """
 
 import argparse
@@ -777,6 +782,35 @@ def _send_morning(
         _log("morning_mark_failed", detail=str(exc))
 
 
+HEARTBEAT_JOB = "notifications-dispatcher"
+
+
+def heartbeat(env: Any, ok: bool, detail: dict[str, Any]) -> None:
+    url, token = env.get("MONITOR_URL"), env.get("HEARTBEAT_TOKEN")
+    if not url or not token:
+        return
+    request = urllib.request.Request(
+        f"{url.rstrip('/')}/heartbeat/{HEARTBEAT_JOB}",
+        data=json.dumps({"ok": ok, **detail}).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15):
+            pass
+    except (OSError, ValueError) as exc:  # HTTPError and URLError are OSError
+        _log("heartbeat_failed", error=type(exc).__name__)
+
+
+def _finish(env: Any, dry_run: bool, code: int, failed: list[str]) -> int:
+    if not dry_run:
+        heartbeat(env, code == 0 and not failed, {"failed": failed})
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="notifications-dispatch", description=__doc__.splitlines()[0]
@@ -807,7 +841,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         )
-        return 2
+        return _finish(env, args.dry_run, 2, ["config"])
     token = env["NOTIFICATIONS_DISPATCH_TOKEN"]
     tasks = Tasks(Http(env["EMPIRE_TASKS_API"], token))
     notes = Notifications(Http(env["EMPIRE_NOTIFICATIONS_API"], token))
@@ -867,7 +901,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         )
-        return 1
+        return _finish(env, args.dry_run, 1, ["delivery"])
     print(
         json.dumps(
             {
@@ -883,7 +917,18 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
     )
-    return (
+    failed = [
+        part
+        for part, bad in (
+            ("rules", rules["errors"]),
+            ("delivery", delivery["failed"] or delivery["errors"]),
+            ("tibo_reset", monitor["errors"]),
+            # Without a sender nothing is ever delivered: silent, so it must alert.
+            ("telegram", send is None),
+        )
+        if bad
+    ]
+    code = (
         1
         if delivery["failed"]
         or rules["errors"]
@@ -891,6 +936,7 @@ def main(argv: list[str] | None = None) -> int:
         or monitor["errors"]
         else 0
     )
+    return _finish(env, args.dry_run, code, failed)
 
 
 if __name__ == "__main__":

@@ -424,3 +424,90 @@ def test_platform_check_is_sent_as_its_own_message():
     )
     assert counts["delivered"] == 1
     assert sent == ["Tasks platform: warning\n\n- warn token_expiring"]
+
+
+class _Recorder:
+    def __init__(self, fail=False):
+        self.calls, self.fail = [], fail
+
+    def __call__(self, request, timeout):
+        import json as _json
+        import urllib.error
+
+        if self.fail:
+            raise urllib.error.URLError("down")
+        self.calls.append(
+            (
+                request.full_url,
+                request.get_header("Authorization"),
+                _json.loads(request.data),
+            )
+        )
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        return _Resp()
+
+
+MONITOR = {"MONITOR_URL": "https://monitor.test/", "HEARTBEAT_TOKEN": "hb"}
+
+
+def test_heartbeat_reports_ok_and_failed_parts(monkeypatch):
+    rec = _Recorder()
+    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    assert dispatch._finish(MONITOR, False, 0, []) == 0
+    assert dispatch._finish(MONITOR, False, 1, ["rules", "telegram"]) == 1
+    assert rec.calls == [
+        (
+            "https://monitor.test/heartbeat/notifications-dispatcher",
+            "Bearer hb",
+            {"ok": True, "failed": []},
+        ),
+        (
+            "https://monitor.test/heartbeat/notifications-dispatcher",
+            "Bearer hb",
+            {"ok": False, "failed": ["rules", "telegram"]},
+        ),
+    ]
+
+
+def test_heartbeat_fails_when_exit_is_zero_but_a_part_is_missing(monkeypatch):
+    rec = _Recorder()
+    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    dispatch._finish(MONITOR, False, 0, ["telegram"])
+    assert rec.calls[0][2] == {"ok": False, "failed": ["telegram"]}
+
+
+def test_heartbeat_skipped_on_dry_run_or_without_config(monkeypatch):
+    rec = _Recorder()
+    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    dispatch._finish(MONITOR, True, 0, [])
+    dispatch._finish({}, False, 0, [])
+    dispatch._finish({"MONITOR_URL": "https://monitor.test"}, False, 0, [])
+    assert rec.calls == []
+
+
+def test_heartbeat_network_error_keeps_exit_code(monkeypatch, capsys):
+    monkeypatch.setattr(dispatch.urllib.request, "urlopen", _Recorder(fail=True))
+    assert dispatch._finish(MONITOR, False, 0, []) == 0
+    assert "heartbeat_failed" in capsys.readouterr().err
+
+
+def test_main_missing_config_sends_failed_heartbeat(monkeypatch):
+    rec = _Recorder()
+    monkeypatch.setattr(dispatch.urllib.request, "urlopen", rec)
+    for key in (
+        "EMPIRE_TASKS_API",
+        "EMPIRE_NOTIFICATIONS_API",
+        "NOTIFICATIONS_DISPATCH_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in MONITOR.items():
+        monkeypatch.setenv(key, value)
+    assert dispatch.main([]) == 2
+    assert rec.calls[0][2] == {"ok": False, "failed": ["config"]}
