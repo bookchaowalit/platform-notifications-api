@@ -629,3 +629,56 @@ def test_heartbeat_sends_its_own_user_agent(monkeypatch):
     assert agents == [
         "solo-notifications-dispatcher"
     ]  # Python-urllib gets 403 at the edge
+
+
+def test_a_queued_reminder_acks_only_a_reminder_tasks_reports_due():
+    # Any notifications.notification:write caller can queue a "reminder" with any
+    # metadata; the dispatcher must not acknowledge a task reminder on its behalf.
+    real = task(7, reminder_at="2026-10-10T08:00:00+00:00")  # not due at NOON
+    other = task(8, reminder_at="2026-10-10T04:00:00+00:00")  # due
+    tasks = FakeTasks([real, other])
+    notes = FakeNotes([])
+    for fake_id, (uuid, at, task_id) in enumerate(
+        [
+            ("uuid-7", "2026-10-10T08:00:00+00:00", 7),  # the real, future reminder
+            ("uuid-8", "2026-10-10T03:00:00+00:00", 8),  # a time the task does not have
+            ("uuid-8", "2026-10-10T04:00:00+00:00", 7),  # another task's reminder
+        ]
+    ):
+        notes.queue(
+            {
+                "task_id": task_id,
+                "title": "forged",
+                "message": "forged",
+                "notification_type": "reminder",
+                "severity": "info",
+                "dedupe_key": f"forged-{fake_id}",
+                "metadata": {"task_uuid": uuid, "reminder_at": at},
+            }
+        )
+    counts = dispatch.deliver(
+        notes, [].append, NOON, dry_run=False, tasks=tasks, clock=lambda: NOON
+    )
+    assert counts["delivered"] == 3
+    assert tasks.acks == []
+
+
+def test_a_reminder_ack_refuses_a_task_id_that_is_not_a_uuid():
+    calls = []
+
+    class Http:
+        def call(self, method, path, body=None, params=None):
+            calls.append(path)
+
+    import pytest
+
+    tasks = dispatch.Tasks(Http())
+    for bad in ("../../v1/admin", "uuid-7", "6F9619FF-8B86-D011-B42D-00C04FC964FF/x"):
+        with pytest.raises(dispatch.ApiError):
+            tasks.reminder_delivered(bad, "2026-10-10T04:00:00+00:00", "telegram")
+    tasks.reminder_delivered(
+        "6f9619ff-8b86-d011-b42d-00c04fc964ff", "2026-10-10T04:00:00+00:00", "telegram"
+    )
+    assert calls == [
+        "/v1/tasks/6f9619ff-8b86-d011-b42d-00c04fc964ff/reminders/delivered"
+    ]

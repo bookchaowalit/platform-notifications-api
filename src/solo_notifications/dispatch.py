@@ -17,7 +17,8 @@ Each run:
    pending engagement review digest as its own message. Every entry gets its
    delivery result recorded (delivered, or failed with the error, up to three
    attempts). A delivered explicit reminder is acknowledged on the task
-   (``/reminders/delivered``) so it does not fire again.
+   (``/reminders/delivered``) so it does not fire again, only when the Tasks API
+   itself reports that task and reminder time as due (never from the entry alone).
 
 One broken rule or entry is logged and skipped; it never blocks the others.
 Delivery is at-least-once: a message whose result cannot be recorded (after
@@ -44,6 +45,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPMessage
@@ -129,6 +131,13 @@ class Http:
             raise ApiError(error.code, f"{method} {path}") from None
 
 
+def _is_uuid(value: Any) -> bool:
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
 class Tasks:
     def __init__(self, http: Http) -> None:
         self.http = http
@@ -158,6 +167,9 @@ class Tasks:
     def reminder_delivered(
         self, task_uuid: str, reminder_at: str, channel: str
     ) -> None:
+        # The id goes into the URL path: only a canonical UUID, never a caller's path.
+        if not _is_uuid(task_uuid):
+            raise ApiError(400, "reminder ack: task id is not a UUID")
         self.http.call(
             "POST",
             f"/v1/tasks/{task_uuid}/reminders/delivered",
@@ -440,10 +452,11 @@ def _already_delivered(
     notes: Notifications, tasks: Tasks, match: dict[str, Any]
 ) -> bool:
     """A reminder delivered earlier whose task acknowledgement failed: acknowledge it now, send nothing."""
-    at = match["metadata"]["reminder_at"]
+    at, task_uuid = match["metadata"]["reminder_at"], match["metadata"]["task_uuid"]
     for entry in notes.delivered_reminders(match["task_id"]):
-        if (entry.get("metadata") or {}).get("reminder_at") == at:
-            tasks.reminder_delivered(match["metadata"]["task_uuid"], at, "telegram")
+        meta = entry.get("metadata") or {}
+        if meta.get("reminder_at") == at and meta.get("task_uuid") == task_uuid:
+            tasks.reminder_delivered(task_uuid, at, "telegram")
             return True
     return False
 
@@ -646,6 +659,7 @@ def deliver(
     """Send what is pending. With ``morning``, task kinds other than explicit reminders
     wait for the morning digest (sent when ``morning_due``) instead of going out every run."""
     counts = {"delivered": 0, "failed": 0, "waiting": 0, "errors": 0}
+    due_reminders: set[tuple[str, str, Any]] | None = None
     since = (now - timedelta(days=2)).isoformat()
     held: list[dict[str, Any]] = []
     if morning is None:
@@ -718,6 +732,21 @@ def deliver(
                 and meta.get("task_uuid")
             ):
                 try:
+                    if due_reminders is None:
+                        due_reminders = _due_reminders(tasks, now)
+                    # Any notification writer can queue a "reminder" with any metadata:
+                    # acknowledge only a reminder the Tasks API itself reports as due.
+                    if (
+                        meta["task_uuid"],
+                        str(meta.get("reminder_at")),
+                        e.get("task_id"),
+                    ) not in due_reminders:
+                        _log(
+                            "reminder_ack_skipped",
+                            notification_id=e.get("id"),
+                            task_id=e.get("task_id"),
+                        )
+                        continue
                     tasks.reminder_delivered(
                         meta["task_uuid"], meta["reminder_at"], "telegram"
                     )
@@ -729,6 +758,15 @@ def deliver(
                     )
         counts["delivered"] += len(entries)
     return counts
+
+
+def _due_reminders(tasks: Tasks, now: datetime) -> set[tuple[str, str, Any]]:
+    """(task uuid, reminder time, task number) of every reminder the Tasks API reports due now."""
+    return {
+        (t["uuid"], str(t.get("reminder_at")), t["id"])
+        for t in tasks.list(reminder_due_before=now.astimezone(UTC).isoformat())
+        if t["status"] not in ("done", "cancelled")
+    }
 
 
 def _utcnow() -> datetime:
