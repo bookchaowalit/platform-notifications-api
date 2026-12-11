@@ -57,7 +57,13 @@ SAMPLES = [
 
 def test_notes_are_console_only_and_cannot_use_delivered_kinds():
     srv = server(Fake())
-    for kind in ("overdue", "reminder", "platform_check", "engagement_review"):
+    for kind in (
+        "overdue",
+        "reminder",
+        "platform_check",
+        "engagement_review",
+        "sales_lead",
+    ):
         with pytest.raises(Exception, match="invalid_arguments"):
             call(
                 srv,
