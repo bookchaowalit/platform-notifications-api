@@ -38,7 +38,7 @@ stateDiagram-v2
   state kind <<choice>>
   [*] --> kind
   kind --> Digest: overdue, due_soon, high_priority, stale, blocked, reminder
-  kind --> OwnMessage: engagement_review, platform_check, tibo_reset
+  kind --> OwnMessage: engagement_review, platform_check, tibo_reset, sales_lead
   kind --> NeverSent: any other type, e.g. note, agent_note, status_change, tibo_reset_monitor_state
   Digest --> [*]
   OwnMessage --> [*]

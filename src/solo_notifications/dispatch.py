@@ -63,6 +63,7 @@ WHOLE_MESSAGE_KINDS = (
     "engagement_review",
     "platform_check",
     "tibo_reset",
+    "sales_lead",  # a show request from a product site (Suanklang /contact)
 )  # sent as their own message, not in the digest
 MAX_PER_DIGEST = 20
 MAX_MESSAGE = 4000  # Telegram allows 4096 characters
@@ -673,7 +674,8 @@ def deliver(
             if morning_due
             else notes.pending(list(MORNING_KINDS), since)
         )
-    # Whole-message kinds: an engagement review and the daily platform check (warning/breach) from empire-platform.
+    # Whole-message kinds: an engagement review, the daily platform check
+    # (warning/breach) from empire-platform, a Tibo reset post and a sales lead.
     reviews = notes.pending(list(WHOLE_MESSAGE_KINDS), since)
     if send is None or quiet(now) or dry_run:
         counts["waiting"] = len(task_entries) + len(reviews) + len(held)

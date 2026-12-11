@@ -426,6 +426,26 @@ def test_platform_check_is_sent_as_its_own_message():
     assert sent == ["Tasks platform: warning\n\n- warn token_expiring"]
 
 
+def test_sales_lead_is_sent_as_its_own_message():
+    notes = FakeNotes([])
+    notes.entries.append(
+        {
+            "id": 1,
+            "notification_type": "sales_lead",
+            "title": "lead",
+            "message": "name 0812345678",
+            "delivered_at": None,
+            "delivery_attempts": 0,
+        }
+    )
+    sent = []
+    counts = dispatch.deliver(
+        notes, sent.append, NOON, dry_run=False, clock=lambda: NOON
+    )
+    assert counts["delivered"] == 1
+    assert sent == ["lead\n\nname 0812345678"]
+
+
 class _Recorder:
     def __init__(self, fail=False):
         self.calls, self.fail = [], fail

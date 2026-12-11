@@ -35,7 +35,9 @@ Permissions: `notifications.rule:read|write`, `notifications.notification:read|w
 due_soon, high_priority, stale, blocked, reminder) against the tasks cell,
 queues each match once per rule, task snapshot and Bangkok day, then — outside
 22:00-07:00 Asia/Bangkok — sends pending task entries as one Telegram digest
-and each engagement review as its own message, records every result, and
+and each engagement review, platform check, Tibo reset post and sales lead
+(a show request from a product site, e.g. Suanklang) as its own message,
+records every result, and
 acknowledges delivered explicit reminders on the task. A broken rule or entry
 is logged and skipped. Variables (Railway only): `EMPIRE_TASKS_API`,
 `EMPIRE_NOTIFICATIONS_API`, `NOTIFICATIONS_DISPATCH_TOKEN` (the 30-day

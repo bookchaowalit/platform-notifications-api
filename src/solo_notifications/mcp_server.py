@@ -315,7 +315,7 @@ RuleType = Literal[
     "reminder",
 ]
 Severity = Literal["info", "warning", "critical", "success"]
-# Kinds the dispatcher never sends to a person (it delivers the task kinds, engagement_review and platform_check),
+# Kinds the dispatcher never sends to a person (it sends task and whole-message kinds),
 # so a note made through MCP stays in the log.
 NoteKind = Literal["note", "agent_note", "status_change"]
 
