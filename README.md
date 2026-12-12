@@ -35,7 +35,7 @@ Permissions: `notifications.rule:read|write`, `notifications.notification:read|w
 due_soon, high_priority, stale, blocked, reminder) against the tasks cell,
 queues each match once per rule, task snapshot and Bangkok day, then — outside
 22:00-07:00 Asia/Bangkok — sends pending task entries as one Telegram digest
-and each engagement review, platform check, Tibo reset post and sales lead
+and each engagement review, platform check, Tibo reset post, sales lead and AI session alert (`agent_session`, queued by the hub's agent hooks when a session waits for the owner or a deploy check fails)
 (a show request from a product site, e.g. Suanklang) as its own message,
 records every result, and
 acknowledges delivered explicit reminders on the task. A broken rule or entry

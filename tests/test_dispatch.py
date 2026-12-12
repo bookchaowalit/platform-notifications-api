@@ -426,6 +426,26 @@ def test_platform_check_is_sent_as_its_own_message():
     assert sent == ["Tasks platform: warning\n\n- warn token_expiring"]
 
 
+def test_agent_session_is_sent_as_its_own_message():
+    notes = FakeNotes([])
+    notes.entries.append(
+        {
+            "id": 1,
+            "notification_type": "agent_session",
+            "title": "AI waits",
+            "message": "session x needs an answer",
+            "delivered_at": None,
+            "delivery_attempts": 0,
+        }
+    )
+    sent = []
+    counts = dispatch.deliver(
+        notes, sent.append, NOON, dry_run=False, clock=lambda: NOON
+    )
+    assert counts["delivered"] == 1
+    assert sent == ["AI waits\n\nsession x needs an answer"]
+
+
 def test_sales_lead_is_sent_as_its_own_message():
     notes = FakeNotes([])
     notes.entries.append(
