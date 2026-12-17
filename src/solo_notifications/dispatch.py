@@ -657,14 +657,21 @@ def slack_mirror(
         request = urllib.request.Request(
             webhook_url,
             method="POST",
-            data=json.dumps({"text": safe, "mrkdwn": False}).encode(),
+            data=json.dumps(
+                {
+                    "text": safe,
+                    "mrkdwn": False,
+                    "unfurl_links": False,
+                    "unfurl_media": False,
+                }
+            ).encode(),
             headers={"Content-Type": "application/json"},
         )
         try:
             with opener.open(request, timeout=SLACK_TIMEOUT) as response:
                 response.read()
         except urllib.error.HTTPError as error:  # never log the URL: it is the secret
-            broken = True
+            broken = error.code != 429  # a rate limit answers at once: try the next one
             _log("slack_failed", error=f"slack_http_{error.code}")
         except Exception as error:  # noqa: BLE001 - messages of URL errors may carry the URL
             broken = True

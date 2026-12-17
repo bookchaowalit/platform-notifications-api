@@ -749,7 +749,12 @@ def test_slack_mirror_posts_after_telegram_accepted(monkeypatch):
     assert sent == ["hello"]
     (request,) = opener.requests
     assert request.full_url == SLACK_URL
-    assert json.loads(request.data) == {"text": "hello", "mrkdwn": False}
+    assert json.loads(request.data) == {
+        "text": "hello",
+        "mrkdwn": False,
+        "unfurl_links": False,
+        "unfurl_media": False,
+    }
 
 
 def test_slack_failure_is_logged_without_the_url_and_never_raised(monkeypatch, capsys):
@@ -856,3 +861,14 @@ def test_a_malformed_slack_url_does_not_stop_telegram(monkeypatch, capsys):
     assert "telegram" in seen
     assert "slack_refused" in err
     assert "evil.test" not in err
+
+
+def test_a_slack_rate_limit_does_not_skip_the_rest_of_the_run(monkeypatch):
+    import urllib.error
+
+    opener = _FakeOpener(urllib.error.HTTPError(SLACK_URL, 429, "slow", {}, None))
+    monkeypatch.setattr(dispatch.urllib.request, "build_opener", lambda *a: opener)
+    send = dispatch.slack_mirror(lambda text: None, SLACK_URL)
+    send("one")
+    send("two")
+    assert len(opener.requests) == 2
