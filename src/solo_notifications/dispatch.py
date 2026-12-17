@@ -68,6 +68,7 @@ WHOLE_MESSAGE_KINDS = (
     "tibo_reset",
     "sales_lead",  # a show request from a product site (Suanklang /contact)
     "agent_session",  # an AI session waits for the owner or a deploy check failed (hub agent hooks)
+    "sentry_issue",  # a new production error (platform-empire backlog-sync, once per issue)
 )  # sent as their own message, not in the digest
 MAX_PER_DIGEST = 20
 MAX_MESSAGE = 4000  # Telegram allows 4096 characters
