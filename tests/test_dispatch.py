@@ -787,7 +787,7 @@ def test_slack_failure_is_logged_without_the_url_and_never_raised(monkeypatch, c
     assert "abcDEF123" not in err
 
 
-def test_a_slack_rate_limit_does_not_drop_the_rest(monkeypatch):
+def test_a_slack_rate_limit_drops_the_rest_like_any_failure(monkeypatch, capsys):
     import urllib.error
 
     mirror, opener = _mirror(
@@ -798,7 +798,31 @@ def test_a_slack_rate_limit_does_not_drop_the_rest(monkeypatch):
     mirror("one")
     mirror("two")
     mirror.flush()
-    assert len(opener.requests) == 2
+    assert len(opener.requests) == 1
+    assert '"dropped": 2' in capsys.readouterr().err
+
+
+def test_slack_copies_stop_when_the_time_budget_is_spent(monkeypatch, capsys):
+    mirror, opener = _mirror(monkeypatch, lambda text: None)
+    monkeypatch.setattr(dispatch, "SLACK_BUDGET", -1)
+    mirror("one")
+    mirror("two")
+    mirror.flush()
+    assert opener.requests == []
+    err = capsys.readouterr().err
+    assert "slack_dropped" in err
+    assert '"reason": "budget"' in err
+
+
+def test_slack_copies_are_dropped_in_quiet_hours(monkeypatch, capsys):
+    mirror, opener = _mirror(monkeypatch, lambda text: None)
+    mirror("late")
+    dispatch._slack_mirrors.append(mirror)
+    monkeypatch.setattr(dispatch, "quiet", lambda now: True)
+    dispatch.flush_slack()
+    assert opener.requests == []
+    assert mirror.pending == []
+    assert '"reason": "quiet"' in capsys.readouterr().err
 
 
 def test_a_message_telegram_refused_is_not_copied_to_slack(monkeypatch):
@@ -852,6 +876,7 @@ def test_main_flushes_slack_after_the_run_even_when_it_crashes(monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(dispatch, "_main", crash)
+    monkeypatch.setattr(dispatch, "quiet", lambda now: False)
     with pytest.raises(RuntimeError):
         dispatch.main(["--dry-run"])
     assert len(opener.requests) == 1

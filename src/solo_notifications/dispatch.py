@@ -625,6 +625,7 @@ def telegram_sender(bot_token: str, chat_id: str) -> Callable[[str], None]:
 SLACK_PREFIX = "https://hooks.slack.com/services/"
 SLACK_TIMEOUT = 5  # seconds
 SLACK_PAUSE = 1.0  # seconds between Slack posts
+SLACK_BUDGET = 60.0  # seconds a run may spend on Slack copies in all
 
 
 class SlackMirror:
@@ -634,8 +635,9 @@ class SlackMirror:
     once Telegram accepted the message, only remembers the text; ``flush`` posts the
     remembered texts to Slack after the run's Telegram work, so Slack can never
     delay a Telegram message, a recorded result or the quiet-hours check. A Slack
-    failure is logged and never raised. After a failure that is not a rate limit
-    the rest is dropped (a copy, not a delivery). The text is sent as plain text
+    failure is logged and never raised. After any failure (a rate limit too), or
+    once ``SLACK_BUDGET`` seconds are spent, the rest is dropped and counted in the
+    log: these are copies, not deliveries. The text is sent as plain text
     with Slack's control characters escaped and link previews off: a notification
     title cannot mention the channel or dress a link up as something else.
 
@@ -659,9 +661,13 @@ class SlackMirror:
 
     def flush(self) -> None:
         texts, self.pending = self.pending, []
+        deadline = time.monotonic() + SLACK_BUDGET
         for index, text in enumerate(texts):
             if index:
                 time.sleep(SLACK_PAUSE)  # Slack allows about one message a second
+            if time.monotonic() > deadline:
+                _log("slack_dropped", reason="budget", count=len(texts) - index)
+                return
             safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             request = urllib.request.Request(
                 self._url,
@@ -682,21 +688,32 @@ class SlackMirror:
             except (
                 urllib.error.HTTPError
             ) as error:  # never log the URL: it is the secret
-                _log("slack_failed", error=f"slack_http_{error.code}")
-                if error.code != 429:  # a rate limit answers at once: try the next one
-                    return
+                error_name = f"slack_http_{error.code}"
             except Exception as error:  # noqa: BLE001 - messages of URL errors may carry the URL
-                _log("slack_failed", error=f"slack_{type(error).__name__}")
-                return
+                error_name = f"slack_{type(error).__name__}"
+            else:
+                continue
+            _log("slack_failed", error=error_name, dropped=len(texts) - index)
+            return
 
 
 _slack_mirrors: list[SlackMirror] = []
 
 
 def flush_slack() -> None:
-    """Post what this run's mirrors kept. Called once, after everything else."""
+    """Post what this run's mirrors kept. Called once, after everything else.
+
+    Quiet hours hold for Slack too: copies of a run that ends inside them are dropped.
+    """
+    is_quiet = quiet(datetime.now(UTC))
     while _slack_mirrors:
-        _slack_mirrors.pop().flush()
+        mirror = _slack_mirrors.pop()
+        if is_quiet:
+            if mirror.pending:
+                _log("slack_dropped", reason="quiet", count=len(mirror.pending))
+            mirror.pending = []
+        else:
+            mirror.flush()
 
 
 def _record(
