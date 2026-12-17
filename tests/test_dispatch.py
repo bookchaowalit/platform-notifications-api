@@ -722,3 +722,82 @@ def test_a_reminder_ack_refuses_a_task_id_that_is_not_a_uuid():
     assert calls == [
         "/v1/tasks/6f9619ff-8b86-d011-b42d-00c04fc964ff/reminders/delivered"
     ]
+
+
+class _FakeOpener:
+    def __init__(self, error=None):
+        self.requests, self.error = [], error
+
+    def open(self, request, timeout=None):
+        import io
+
+        self.requests.append(request)
+        if self.error:
+            raise self.error
+        return io.BytesIO(b"ok")
+
+
+SLACK_URL = "https://hooks.slack.com/services/T000/B000/abcDEF123"
+
+
+def test_slack_mirror_posts_after_telegram_accepted(monkeypatch):
+    import json
+
+    opener, sent = _FakeOpener(), []
+    monkeypatch.setattr(dispatch.urllib.request, "build_opener", lambda *a: opener)
+    dispatch.slack_mirror(sent.append, SLACK_URL)("hello")
+    assert sent == ["hello"]
+    (request,) = opener.requests
+    assert request.full_url == SLACK_URL
+    assert json.loads(request.data) == {"text": "hello"}
+
+
+def test_slack_failure_is_logged_without_the_url_and_never_raised(monkeypatch, capsys):
+    import urllib.error
+
+    for error in (
+        urllib.error.HTTPError(SLACK_URL, 404, "no_service", {}, None),
+        OSError(f"cannot reach {SLACK_URL}"),
+    ):
+        opener, sent = _FakeOpener(error), []
+        monkeypatch.setattr(
+            dispatch.urllib.request, "build_opener", lambda *a, o=opener: o
+        )
+        dispatch.slack_mirror(sent.append, SLACK_URL)("hello")
+        assert sent == ["hello"]
+    err = capsys.readouterr().err
+    assert "slack_http_404" in err
+    assert "slack_OSError" in err
+    assert "hooks.slack.com" not in err
+    assert "abcDEF123" not in err
+
+
+def test_slack_is_not_tried_when_telegram_fails(monkeypatch):
+    import pytest
+
+    opener = _FakeOpener()
+    monkeypatch.setattr(dispatch.urllib.request, "build_opener", lambda *a: opener)
+
+    def refuse(text):
+        raise RuntimeError("telegram_http_500")
+
+    with pytest.raises(RuntimeError):
+        dispatch.slack_mirror(refuse, SLACK_URL)("hello")
+    assert opener.requests == []
+
+
+def test_a_malformed_slack_url_is_refused_without_echo():
+    import pytest
+
+    for bad in (
+        "https://evil.test/services/T0/B0/x",
+        SLACK_URL + "?a=1",
+        SLACK_PREFIX_ONLY,
+    ):
+        with pytest.raises(SystemExit) as exc:
+            dispatch.slack_mirror(lambda text: None, bad)
+        assert "evil" not in str(exc.value)
+        assert "T000" not in str(exc.value)
+
+
+SLACK_PREFIX_ONLY = "https://hooks.slack.com/services/"

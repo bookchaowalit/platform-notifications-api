@@ -29,6 +29,9 @@ retries) may be sent again on the next run, never silently dropped.
 Environment: ``EMPIRE_TASKS_API``, ``EMPIRE_NOTIFICATIONS_API``,
 ``NOTIFICATIONS_DISPATCH_TOKEN`` (reminder-worker), and for delivery
 ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID``. Nothing secret is printed.
+With ``SLACK_WEBHOOK_URL`` (a Slack incoming webhook) every message Telegram
+accepted is also posted to that Slack channel; a Slack failure is logged and
+never changes delivery or the exit code.
 With ``MONITOR_URL`` + ``HEARTBEAT_TOKEN`` every run that is not a dry run
 reports heartbeat ``notifications-dispatcher`` to the uptime Worker, which
 alerts when runs stop or fail (``failed`` lists the parts: config, rules,
@@ -619,6 +622,43 @@ def telegram_sender(bot_token: str, chat_id: str) -> Callable[[str], None]:
     return send
 
 
+SLACK_PREFIX = "https://hooks.slack.com/services/"
+
+
+def slack_mirror(
+    send: Callable[[str], None], webhook_url: str
+) -> Callable[[str], None]:
+    """``send`` that also posts each delivered message to a Slack incoming webhook.
+
+    Telegram stays the channel of record: Slack is tried only after Telegram
+    accepted the message, and a Slack failure is logged and never raised, so it
+    cannot cause a resend or mark an entry failed.
+    """
+    webhook_url = webhook_url.strip()
+    rest = webhook_url.removeprefix(SLACK_PREFIX)
+    if rest == webhook_url or not rest.replace("/", "").isalnum():
+        raise SystemExit("SLACK_WEBHOOK_URL has an unexpected format")  # never echo it
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def mirrored(text: str) -> None:
+        send(text)
+        request = urllib.request.Request(
+            webhook_url,
+            method="POST",
+            data=json.dumps({"text": text}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with opener.open(request, timeout=20) as response:
+                response.read()
+        except urllib.error.HTTPError as error:  # never log the URL: it is the secret
+            _log("slack_failed", error=f"slack_http_{error.code}")
+        except Exception as error:  # noqa: BLE001 - messages of URL errors may carry the URL
+            _log("slack_failed", error=f"slack_{type(error).__name__}")
+
+    return mirrored
+
+
 def _record(
     notes: Notifications,
     entry: dict[str, Any],
@@ -941,6 +981,8 @@ def _main(argv: list[str] | None = None) -> int:
             if env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID")
             else None
         )
+        if send is not None and env.get("SLACK_WEBHOOK_URL"):
+            send = slack_mirror(send, env["SLACK_WEBHOOK_URL"])
         morning = Morning.from_env(env)
     except (
         SystemExit
