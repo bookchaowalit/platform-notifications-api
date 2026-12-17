@@ -29,6 +29,9 @@ retries) may be sent again on the next run, never silently dropped.
 Environment: ``EMPIRE_TASKS_API``, ``EMPIRE_NOTIFICATIONS_API``,
 ``NOTIFICATIONS_DISPATCH_TOKEN`` (reminder-worker), and for delivery
 ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID``. Nothing secret is printed.
+With ``SLACK_WEBHOOK_URL`` (a Slack incoming webhook) every message Telegram
+accepted is also posted to that Slack channel at the end of the run; a Slack
+failure or a malformed URL is logged and never changes delivery or the exit code.
 With ``MONITOR_URL`` + ``HEARTBEAT_TOKEN`` every run that is not a dry run
 reports heartbeat ``notifications-dispatcher`` to the uptime Worker, which
 alerts when runs stop or fail (``failed`` lists the parts: config, rules,
@@ -619,6 +622,100 @@ def telegram_sender(bot_token: str, chat_id: str) -> Callable[[str], None]:
     return send
 
 
+SLACK_PREFIX = "https://hooks.slack.com/services/"
+SLACK_TIMEOUT = 5  # seconds
+SLACK_PAUSE = 1.0  # seconds between Slack posts
+SLACK_BUDGET = 60.0  # seconds a run may spend on Slack copies in all
+
+
+class SlackMirror:
+    """A sender that also keeps each delivered message for a Slack incoming webhook.
+
+    Telegram stays the channel of record. Calling the mirror sends by Telegram and,
+    once Telegram accepted the message, only remembers the text; ``flush`` posts the
+    remembered texts to Slack after the run's Telegram work, so Slack can never
+    delay a Telegram message, a recorded result or the quiet-hours check. A Slack
+    failure is logged and never raised. After any failure (a rate limit too), or
+    once ``SLACK_BUDGET`` seconds are spent, the rest is dropped and counted in the
+    log: these are copies, not deliveries. The text is sent as plain text
+    with Slack's control characters escaped and link previews off: a notification
+    title cannot mention the channel or dress a link up as something else.
+
+    Raises ``ValueError`` (without the URL) when the webhook URL is not a Slack one.
+    """
+
+    def __init__(self, send: Callable[[str], None], webhook_url: str) -> None:
+        webhook_url = webhook_url.strip()
+        rest = webhook_url.removeprefix(SLACK_PREFIX)
+        if rest == webhook_url or not rest.replace("/", "").isalnum():
+            raise ValueError(
+                "SLACK_WEBHOOK_URL has an unexpected format"
+            )  # never echo it
+        self._send, self._url = send, webhook_url
+        self._opener = urllib.request.build_opener(_NoRedirect)
+        self.pending: list[str] = []
+
+    def __call__(self, text: str) -> None:
+        self._send(text)
+        self.pending.append(text)
+
+    def flush(self) -> None:
+        texts, self.pending = self.pending, []
+        deadline = time.monotonic() + SLACK_BUDGET
+        for index, text in enumerate(texts):
+            if index:
+                time.sleep(SLACK_PAUSE)  # Slack allows about one message a second
+            if time.monotonic() > deadline:
+                _log("slack_dropped", reason="budget", count=len(texts) - index)
+                return
+            safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            request = urllib.request.Request(
+                self._url,
+                method="POST",
+                data=json.dumps(
+                    {
+                        "text": safe,
+                        "mrkdwn": False,
+                        "unfurl_links": False,
+                        "unfurl_media": False,
+                    }
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with self._opener.open(request, timeout=SLACK_TIMEOUT) as response:
+                    response.read()
+            except (
+                urllib.error.HTTPError
+            ) as error:  # never log the URL: it is the secret
+                error_name = f"slack_http_{error.code}"
+            except Exception as error:  # noqa: BLE001 - messages of URL errors may carry the URL
+                error_name = f"slack_{type(error).__name__}"
+            else:
+                continue
+            _log("slack_failed", error=error_name, dropped=len(texts) - index)
+            return
+
+
+_slack_mirrors: list[SlackMirror] = []
+
+
+def flush_slack() -> None:
+    """Post what this run's mirrors kept. Called once, after everything else.
+
+    Quiet hours hold for Slack too: copies of a run that ends inside them are dropped.
+    """
+    is_quiet = quiet(datetime.now(UTC))
+    while _slack_mirrors:
+        mirror = _slack_mirrors.pop()
+        if is_quiet:
+            if mirror.pending:
+                _log("slack_dropped", reason="quiet", count=len(mirror.pending))
+            mirror.pending = []
+        else:
+            mirror.flush()
+
+
 def _record(
     notes: Notifications,
     entry: dict[str, Any],
@@ -895,6 +992,8 @@ def main(argv: list[str] | None = None) -> int:
         ):  # same reading as _main (--dry too)
             heartbeat(os.environ, False, {"failed": ["crash"]})
         raise
+    finally:
+        flush_slack()  # after the Telegram work, the records and the heartbeat
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -941,6 +1040,14 @@ def _main(argv: list[str] | None = None) -> int:
             if env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID")
             else None
         )
+        if send is not None and env.get("SLACK_WEBHOOK_URL"):
+            try:
+                mirror = SlackMirror(send, env["SLACK_WEBHOOK_URL"])
+            except ValueError:  # a bad Slack setting must not stop Telegram
+                _log("slack_refused", error="unexpected_format")
+            else:
+                _slack_mirrors.append(mirror)
+                send = mirror
         morning = Morning.from_env(env)
     except (
         SystemExit

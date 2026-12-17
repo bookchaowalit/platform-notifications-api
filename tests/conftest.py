@@ -25,6 +25,12 @@ from solo_notifications.platform import Action, Denied, PlatformUnavailable
 ISSUER = "empire-platform-test"
 
 
+@pytest.fixture(autouse=True)
+def _no_real_slack(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A test never posts to the Slack webhook of the shell it runs in."""
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+
+
 @pytest.fixture(scope="session")
 def cluster() -> Iterator[LocalCluster]:
     root = Path(tempfile.mkdtemp(prefix="sd-"))

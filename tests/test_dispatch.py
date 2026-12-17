@@ -722,3 +722,193 @@ def test_a_reminder_ack_refuses_a_task_id_that_is_not_a_uuid():
     assert calls == [
         "/v1/tasks/6f9619ff-8b86-d011-b42d-00c04fc964ff/reminders/delivered"
     ]
+
+
+class _FakeOpener:
+    def __init__(self, error=None):
+        self.requests, self.error = [], error
+
+    def open(self, request, timeout=None):
+        import io
+
+        self.requests.append(request)
+        if self.error:
+            raise self.error
+        return io.BytesIO(b"ok")
+
+
+SLACK_URL = "https://hooks.slack.com/services/T000/B000/abcDEF123"
+
+
+def _mirror(monkeypatch, send, error=None):
+    opener = _FakeOpener(error)
+    monkeypatch.setattr(dispatch.urllib.request, "build_opener", lambda *a: opener)
+    monkeypatch.setattr(dispatch, "SLACK_PAUSE", 0)
+    return dispatch.SlackMirror(send, SLACK_URL), opener
+
+
+def test_slack_gets_the_message_only_at_flush_after_telegram(monkeypatch):
+    import json
+
+    sent = []
+    mirror, opener = _mirror(monkeypatch, sent.append)
+    mirror("hello")
+    assert sent == ["hello"]
+    assert opener.requests == []  # nothing between Telegram messages
+    mirror.flush()
+    (request,) = opener.requests
+    assert request.full_url == SLACK_URL
+    assert json.loads(request.data) == {
+        "text": "hello",
+        "mrkdwn": False,
+        "unfurl_links": False,
+        "unfurl_media": False,
+    }
+    mirror.flush()
+    assert len(opener.requests) == 1  # flushed once
+
+
+def test_slack_failure_is_logged_without_the_url_and_never_raised(monkeypatch, capsys):
+    import urllib.error
+
+    for error in (
+        urllib.error.HTTPError(SLACK_URL, 404, "no_service", {}, None),
+        OSError(f"cannot reach {SLACK_URL}"),
+    ):
+        mirror, opener = _mirror(monkeypatch, lambda text: None, error)
+        for text in ("one", "two", "three"):
+            mirror(text)
+        mirror.flush()
+        assert len(opener.requests) == 1  # the rest of the copies are dropped
+    err = capsys.readouterr().err
+    assert "slack_http_404" in err
+    assert "slack_OSError" in err
+    assert "hooks.slack.com" not in err
+    assert "abcDEF123" not in err
+
+
+def test_a_slack_rate_limit_drops_the_rest_like_any_failure(monkeypatch, capsys):
+    import urllib.error
+
+    mirror, opener = _mirror(
+        monkeypatch,
+        lambda text: None,
+        urllib.error.HTTPError(SLACK_URL, 429, "slow", {}, None),
+    )
+    mirror("one")
+    mirror("two")
+    mirror.flush()
+    assert len(opener.requests) == 1
+    assert '"dropped": 2' in capsys.readouterr().err
+
+
+def test_slack_copies_stop_when_the_time_budget_is_spent(monkeypatch, capsys):
+    mirror, opener = _mirror(monkeypatch, lambda text: None)
+    monkeypatch.setattr(dispatch, "SLACK_BUDGET", -1)
+    mirror("one")
+    mirror("two")
+    mirror.flush()
+    assert opener.requests == []
+    err = capsys.readouterr().err
+    assert "slack_dropped" in err
+    assert '"reason": "budget"' in err
+
+
+def test_slack_copies_are_dropped_in_quiet_hours(monkeypatch, capsys):
+    mirror, opener = _mirror(monkeypatch, lambda text: None)
+    mirror("late")
+    dispatch._slack_mirrors.append(mirror)
+    monkeypatch.setattr(dispatch, "quiet", lambda now: True)
+    dispatch.flush_slack()
+    assert opener.requests == []
+    assert mirror.pending == []
+    assert '"reason": "quiet"' in capsys.readouterr().err
+
+
+def test_a_message_telegram_refused_is_not_copied_to_slack(monkeypatch):
+    import pytest
+
+    def refuse(text):
+        raise RuntimeError("telegram_http_500")
+
+    mirror, opener = _mirror(monkeypatch, refuse)
+    with pytest.raises(RuntimeError):
+        mirror("hello")
+    mirror.flush()
+    assert opener.requests == []
+
+
+def test_a_malformed_slack_url_is_refused_without_echo():
+    import pytest
+
+    for bad in (
+        "https://evil.test/services/T0/B0/x",
+        SLACK_URL + "?a=1",
+        "https://hooks.slack.com/services/",
+    ):
+        with pytest.raises(ValueError, match="unexpected format") as exc:
+            dispatch.SlackMirror(lambda text: None, bad)
+        assert "evil" not in str(exc.value)
+        assert "T000" not in str(exc.value)
+
+
+def test_slack_text_cannot_mention_the_channel_or_hide_a_link(monkeypatch):
+    import json
+
+    mirror, opener = _mirror(monkeypatch, lambda text: None)
+    mirror("<!channel> pay <https://evil.test|bank.test> & go")
+    mirror.flush()
+    body = json.loads(opener.requests[0].data)
+    assert body["text"] == (
+        "&lt;!channel&gt; pay &lt;https://evil.test|bank.test&gt; &amp; go"
+    )
+    assert body["mrkdwn"] is False
+
+
+def test_main_flushes_slack_after_the_run_even_when_it_crashes(monkeypatch):
+    import pytest
+
+    mirror, opener = _mirror(monkeypatch, lambda text: None)
+    mirror("kept")
+    dispatch._slack_mirrors.append(mirror)
+
+    def crash(argv):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dispatch, "_main", crash)
+    monkeypatch.setattr(dispatch, "quiet", lambda now: False)
+    with pytest.raises(RuntimeError):
+        dispatch.main(["--dry-run"])
+    assert len(opener.requests) == 1
+    assert dispatch._slack_mirrors == []
+
+
+def test_a_malformed_slack_url_does_not_stop_telegram(monkeypatch, capsys):
+    """`_main` keeps the Telegram sender and only logs that Slack was refused."""
+    import pytest
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def morning_from_env(env):
+        raise Stop
+
+    monkeypatch.setenv("EMPIRE_TASKS_API", "https://tasks.test")
+    monkeypatch.setenv("EMPIRE_NOTIFICATIONS_API", "https://notes.test")
+    monkeypatch.setenv("NOTIFICATIONS_DISPATCH_TOKEN", "t")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "1:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://evil.test/hook")
+    monkeypatch.setattr(
+        dispatch, "telegram_sender", lambda *a: seen.setdefault("telegram", a)
+    )
+    monkeypatch.setattr(dispatch.Morning, "from_env", morning_from_env)
+    with pytest.raises(Stop):
+        dispatch._main(["--dry-run"])
+    err = capsys.readouterr().err
+    assert "telegram" in seen
+    assert "slack_refused" in err
+    assert "evil.test" not in err
+    assert dispatch._slack_mirrors == []

@@ -42,7 +42,7 @@ acknowledges delivered explicit reminders on the task. A broken rule or entry
 is logged and skipped. Variables (Railway only): `EMPIRE_TASKS_API`,
 `EMPIRE_NOTIFICATIONS_API`, `NOTIFICATIONS_DISPATCH_TOKEN` (the 30-day
 `reminder-worker` automation token; rotate with the other cell tokens),
-`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`. Optional `SLACK_WEBHOOK_URL` (a Slack incoming webhook): every message Telegram accepted is also posted to that Slack channel; a Slack failure or a malformed URL is only logged.
 
 ### Morning digest
 
