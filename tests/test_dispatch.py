@@ -749,7 +749,7 @@ def test_slack_mirror_posts_after_telegram_accepted(monkeypatch):
     assert sent == ["hello"]
     (request,) = opener.requests
     assert request.full_url == SLACK_URL
-    assert json.loads(request.data) == {"text": "hello"}
+    assert json.loads(request.data) == {"text": "hello", "mrkdwn": False}
 
 
 def test_slack_failure_is_logged_without_the_url_and_never_raised(monkeypatch, capsys):
@@ -794,10 +794,65 @@ def test_a_malformed_slack_url_is_refused_without_echo():
         SLACK_URL + "?a=1",
         SLACK_PREFIX_ONLY,
     ):
-        with pytest.raises(SystemExit) as exc:
+        with pytest.raises(ValueError, match="unexpected format") as exc:
             dispatch.slack_mirror(lambda text: None, bad)
         assert "evil" not in str(exc.value)
         assert "T000" not in str(exc.value)
 
 
 SLACK_PREFIX_ONLY = "https://hooks.slack.com/services/"
+
+
+def test_slack_text_cannot_mention_the_channel_or_hide_a_link(monkeypatch):
+    import json
+
+    opener = _FakeOpener()
+    monkeypatch.setattr(dispatch.urllib.request, "build_opener", lambda *a: opener)
+    dispatch.slack_mirror(lambda text: None, SLACK_URL)(
+        "<!channel> pay <https://evil.test|bank.test> & go"
+    )
+    body = json.loads(opener.requests[0].data)
+    assert body["text"] == (
+        "&lt;!channel&gt; pay &lt;https://evil.test|bank.test&gt; &amp; go"
+    )
+    assert body["mrkdwn"] is False
+
+
+def test_slack_is_skipped_for_the_rest_of_the_run_after_one_failure(monkeypatch):
+    opener, sent = _FakeOpener(TimeoutError()), []
+    monkeypatch.setattr(dispatch.urllib.request, "build_opener", lambda *a: opener)
+    send = dispatch.slack_mirror(sent.append, SLACK_URL)
+    for text in ("one", "two", "three"):
+        send(text)
+    assert sent == ["one", "two", "three"]
+    assert len(opener.requests) == 1
+
+
+def test_a_malformed_slack_url_does_not_stop_telegram(monkeypatch, capsys):
+    """`_main` keeps the Telegram sender and only logs that Slack was refused."""
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def morning_from_env(env):
+        raise Stop
+
+    monkeypatch.setenv("EMPIRE_TASKS_API", "https://tasks.test")
+    monkeypatch.setenv("EMPIRE_NOTIFICATIONS_API", "https://notes.test")
+    monkeypatch.setenv("NOTIFICATIONS_DISPATCH_TOKEN", "t")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "1:abc")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://evil.test/hook")
+    monkeypatch.setattr(
+        dispatch, "telegram_sender", lambda *a: seen.setdefault("telegram", a)
+    )
+    monkeypatch.setattr(dispatch.Morning, "from_env", morning_from_env)
+    import pytest
+
+    with pytest.raises(Stop):
+        dispatch._main(["--dry-run"])
+    err = capsys.readouterr().err
+    assert "telegram" in seen
+    assert "slack_refused" in err
+    assert "evil.test" not in err

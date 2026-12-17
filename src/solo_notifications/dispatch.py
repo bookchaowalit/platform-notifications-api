@@ -30,8 +30,8 @@ Environment: ``EMPIRE_TASKS_API``, ``EMPIRE_NOTIFICATIONS_API``,
 ``NOTIFICATIONS_DISPATCH_TOKEN`` (reminder-worker), and for delivery
 ``TELEGRAM_BOT_TOKEN`` + ``TELEGRAM_CHAT_ID``. Nothing secret is printed.
 With ``SLACK_WEBHOOK_URL`` (a Slack incoming webhook) every message Telegram
-accepted is also posted to that Slack channel; a Slack failure is logged and
-never changes delivery or the exit code.
+accepted is also posted to that Slack channel; a Slack failure or a malformed
+URL is logged and never changes delivery or the exit code.
 With ``MONITOR_URL`` + ``HEARTBEAT_TOKEN`` every run that is not a dry run
 reports heartbeat ``notifications-dispatcher`` to the uptime Worker, which
 alerts when runs stop or fail (``failed`` lists the parts: config, rules,
@@ -623,6 +623,7 @@ def telegram_sender(bot_token: str, chat_id: str) -> Callable[[str], None]:
 
 
 SLACK_PREFIX = "https://hooks.slack.com/services/"
+SLACK_TIMEOUT = 5  # seconds; Slack is a copy, it must not hold up Telegram
 
 
 def slack_mirror(
@@ -632,28 +633,41 @@ def slack_mirror(
 
     Telegram stays the channel of record: Slack is tried only after Telegram
     accepted the message, and a Slack failure is logged and never raised, so it
-    cannot cause a resend or mark an entry failed.
+    cannot cause a resend or mark an entry failed. After the first failure Slack
+    is skipped for the rest of the run, so a Slack outage costs one short timeout
+    and never slows the Telegram deliveries behind it. The text is sent as plain
+    text with Slack's control characters escaped: a notification title cannot
+    mention the channel or dress a link up as something else.
+
+    Raises ``ValueError`` (without the URL) when the webhook URL is not a Slack one.
     """
     webhook_url = webhook_url.strip()
     rest = webhook_url.removeprefix(SLACK_PREFIX)
     if rest == webhook_url or not rest.replace("/", "").isalnum():
-        raise SystemExit("SLACK_WEBHOOK_URL has an unexpected format")  # never echo it
+        raise ValueError("SLACK_WEBHOOK_URL has an unexpected format")  # never echo it
     opener = urllib.request.build_opener(_NoRedirect)
+    broken = False
 
     def mirrored(text: str) -> None:
+        nonlocal broken
         send(text)
+        if broken:
+            return
+        safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         request = urllib.request.Request(
             webhook_url,
             method="POST",
-            data=json.dumps({"text": text}).encode(),
+            data=json.dumps({"text": safe, "mrkdwn": False}).encode(),
             headers={"Content-Type": "application/json"},
         )
         try:
-            with opener.open(request, timeout=20) as response:
+            with opener.open(request, timeout=SLACK_TIMEOUT) as response:
                 response.read()
         except urllib.error.HTTPError as error:  # never log the URL: it is the secret
+            broken = True
             _log("slack_failed", error=f"slack_http_{error.code}")
         except Exception as error:  # noqa: BLE001 - messages of URL errors may carry the URL
+            broken = True
             _log("slack_failed", error=f"slack_{type(error).__name__}")
 
     return mirrored
@@ -982,7 +996,10 @@ def _main(argv: list[str] | None = None) -> int:
             else None
         )
         if send is not None and env.get("SLACK_WEBHOOK_URL"):
-            send = slack_mirror(send, env["SLACK_WEBHOOK_URL"])
+            try:
+                send = slack_mirror(send, env["SLACK_WEBHOOK_URL"])
+            except ValueError:  # a bad Slack setting must not stop Telegram
+                _log("slack_refused", error="unexpected_format")
         morning = Morning.from_env(env)
     except (
         SystemExit
