@@ -446,6 +446,28 @@ def test_agent_session_is_sent_as_its_own_message():
     assert sent == ["AI waits\n\nsession x needs an answer"]
 
 
+def test_sentry_issue_is_sent_as_its_own_message():
+    notes = FakeNotes([])
+    notes.entries.append(
+        {
+            "id": 1,
+            "notification_type": "sentry_issue",
+            "title": "Sentry: api: ValueError",
+            "message": "api: ValueError\nhttps://sentry.example/issues/1/",
+            "delivered_at": None,
+            "delivery_attempts": 0,
+        }
+    )
+    sent = []
+    counts = dispatch.deliver(
+        notes, sent.append, NOON, dry_run=False, clock=lambda: NOON
+    )
+    assert counts["delivered"] == 1
+    assert sent == [
+        "Sentry: api: ValueError\n\napi: ValueError\nhttps://sentry.example/issues/1/"
+    ]
+
+
 def test_sales_lead_is_sent_as_its_own_message():
     notes = FakeNotes([])
     notes.entries.append(
