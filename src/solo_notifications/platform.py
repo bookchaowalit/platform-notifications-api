@@ -80,8 +80,8 @@ def _checked_decide_url(url: str) -> str:
         not parts.hostname
         or parts.username
         or parts.password
-        or parts.query
-        or parts.fragment
+        or "?" in base
+        or "#" in base
     ):
         raise ValueError(
             "EMPIRE_DECIDE_URL must be a base URL with a host and no query or fragment"

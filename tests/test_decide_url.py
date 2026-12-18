@@ -62,6 +62,8 @@ def test_an_insecure_decide_url_is_refused_by_name():
         "https:///v1",
         "https://identity.example/?x=1",
         "https://identity.example/#frag",
+        "https://identity.example?",
+        "https://identity.example#",
         "https://user:pw@identity.example",
     ],
 )
