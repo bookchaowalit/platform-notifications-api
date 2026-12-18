@@ -57,6 +57,10 @@ class Platform(Protocol):
 
 
 def _checked_base(url: str) -> str:
+    return _checked_url(url, "EMPIRE_PLATFORM_URL")
+
+
+def _checked_url(url: str, name: str) -> str:
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     try:
@@ -64,23 +68,53 @@ def _checked_base(url: str) -> str:
     except ValueError:
         loopback = host == "localhost"
     if parts.scheme != "https" and not (parts.scheme == "http" and loopback):
-        raise ValueError("EMPIRE_PLATFORM_URL must be https (http only on loopback)")
+        raise ValueError(f"{name} must be https (http only on loopback)")
     return url.rstrip("/")
 
 
+def _checked_decide_url(url: str) -> str:
+    """EMPIRE_DECIDE_URL: like the platform URL, and a plain base (host, optional path) the decide path joins."""
+    base = _checked_url(url, "EMPIRE_DECIDE_URL")
+    parts = urllib.parse.urlsplit(base)
+    if (
+        not parts.hostname
+        or parts.username
+        or parts.password
+        or "?" in base
+        or "#" in base
+    ):
+        raise ValueError(
+            "EMPIRE_DECIDE_URL must be a base URL with a host and no query or fragment"
+        )
+    return base
+
+
 class HttpPlatform:
+    """``decide_url`` (``EMPIRE_DECIDE_URL``) sends only ``/v1/authz/decide`` elsewhere, such as
+    platform-identity during the identity cutover; executions and graph events stay on ``base_url``."""
+
     def __init__(
-        self, base_url: str, timeout: float = 10.0, client: httpx.Client | None = None
+        self,
+        base_url: str,
+        timeout: float = 10.0,
+        client: httpx.Client | None = None,
+        decide_url: str | None = None,
     ) -> None:
         self.base = _checked_base(base_url)
+        self.decide_base = _checked_decide_url(decide_url) if decide_url else self.base
         self.client = client or httpx.Client(timeout=timeout, follow_redirects=False)
 
     def _post(
-        self, path: str, token: str, channel: str, body: dict[str, Any]
+        self,
+        path: str,
+        token: str,
+        channel: str,
+        body: dict[str, Any],
+        base: str | None = None,
     ) -> httpx.Response:
         try:
             return self.client.post(
-                f"{self.base}{path}",
+                f"{base or self.base}{path}",
                 json=body,
                 headers={
                     "Authorization": f"Bearer {token}",
@@ -102,7 +136,9 @@ class HttpPlatform:
         return body
 
     def decide(self, token: str, channel: str, action: Action) -> bool:
-        response = self._post("/v1/authz/decide", token, channel, self._body(action))
+        response = self._post(
+            "/v1/authz/decide", token, channel, self._body(action), self.decide_base
+        )
         if response.status_code == 401:
             raise Denied(401, "unauthenticated", "platform_refused_token")
         if response.status_code != 200:
