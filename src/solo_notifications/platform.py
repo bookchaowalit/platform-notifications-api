@@ -72,6 +72,23 @@ def _checked_url(url: str, name: str) -> str:
     return url.rstrip("/")
 
 
+def _checked_decide_url(url: str) -> str:
+    """EMPIRE_DECIDE_URL: like the platform URL, and a plain base (host, optional path) the decide path joins."""
+    base = _checked_url(url, "EMPIRE_DECIDE_URL")
+    parts = urllib.parse.urlsplit(base)
+    if (
+        not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(
+            "EMPIRE_DECIDE_URL must be a base URL with a host and no query or fragment"
+        )
+    return base
+
+
 class HttpPlatform:
     """``decide_url`` (``EMPIRE_DECIDE_URL``) sends only ``/v1/authz/decide`` elsewhere, such as
     platform-identity during the identity cutover; executions and graph events stay on ``base_url``."""
@@ -84,9 +101,7 @@ class HttpPlatform:
         decide_url: str | None = None,
     ) -> None:
         self.base = _checked_base(base_url)
-        self.decide_base = (
-            _checked_url(decide_url, "EMPIRE_DECIDE_URL") if decide_url else self.base
-        )
+        self.decide_base = _checked_decide_url(decide_url) if decide_url else self.base
         self.client = client or httpx.Client(timeout=timeout, follow_redirects=False)
 
     def _post(

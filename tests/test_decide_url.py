@@ -54,3 +54,17 @@ def test_without_a_decide_url_everything_stays_on_the_platform():
 def test_an_insecure_decide_url_is_refused_by_name():
     with pytest.raises(ValueError, match="EMPIRE_DECIDE_URL must be https"):
         HttpPlatform("https://platform.example", decide_url="http://identity.example")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https:///v1",
+        "https://identity.example/?x=1",
+        "https://identity.example/#frag",
+        "https://user:pw@identity.example",
+    ],
+)
+def test_a_decide_url_that_is_not_a_plain_base_is_refused(url):
+    with pytest.raises(ValueError, match="EMPIRE_DECIDE_URL must be"):
+        HttpPlatform("https://platform.example", decide_url=url)
