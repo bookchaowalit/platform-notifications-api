@@ -809,7 +809,11 @@ def main() -> None:
         TokenVerifier(
             pem, issuer, extra_public_key_pems=(next_pem,) if next_pem else ()
         ),
-        HttpPlatform(platform_url),
+        # EMPIRE_DECIDE_URL: identity cutover canary (platform-identity CANARY-AND-ROLLBACK C1).
+        HttpPlatform(
+            platform_url,
+            decide_url=os.environ.get("EMPIRE_DECIDE_URL", "").strip() or None,
+        ),
     )
     gateway.install(app, through_gateway)
     uvicorn.run(
