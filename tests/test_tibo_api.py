@@ -18,7 +18,7 @@ def test_seed_restart_dedupe_and_delivery_through_notifications_api(
     class LocalHttp:
         # Only the external HTTP boundary is replaced; API validation, auth, transactions,
         # dedupe and durable rows all run against the disposable PostgreSQL fixture.
-        def call(self, method, path, body=None, params=None):
+        def call(self, method, path, body=None, params=None, **_retry):
             response = client.request(
                 method, path, json=body, params=params, headers=headers
             )

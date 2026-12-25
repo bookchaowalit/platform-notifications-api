@@ -51,7 +51,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from http.client import HTTPMessage
+from http.client import HTTPException, HTTPMessage
 from typing import IO, Any
 from zoneinfo import ZoneInfo
 
@@ -74,6 +74,9 @@ MAX_PER_DIGEST = 20
 MAX_MESSAGE = 4000  # Telegram allows 4096 characters
 TITLE = 500  # the notifications API limit for title and task_title
 MAX_ATTEMPTS = 3
+CALL_TRIES = 3  # one API call: the first try and two more
+WAIT_BUDGET = 60.0  # seconds a run may wait between tries, for each API
+UNREACHABLE_LIMIT = 3  # calls in a row without an answer before the run stops asking
 QUIET = (22, 7)  # from 22:00 until 07:00 Bangkok time
 
 
@@ -91,13 +94,32 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class ApiError(RuntimeError):
-    def __init__(self, status: int, where: str) -> None:
-        super().__init__(f"{where}: HTTP {status}")
-        self.status = status
+    """``status`` is 0 when no answer came: the call may or may not have been carried out."""
+
+    def __init__(
+        self, status: int, where: str, reason: str = "", retry_after: float = 0
+    ) -> None:
+        super().__init__(f"{where}: {reason or f'HTTP {status}'}")
+        self.status, self.retry_after = status, retry_after
+
+    @property
+    def transient(self) -> bool:
+        return self.status in (0, 429) or self.status >= 500
+
+
+def _retry_after(headers: Any) -> float:
+    """The seconds form of Retry-After; 0 when absent or a date."""
+    value = str((headers or {}).get("Retry-After") or "").strip()
+    return float(value) if value.isascii() and value.isdigit() else 0
 
 
 class Http:
-    """Bearer JSON client for one API (https only, no redirects)."""
+    """Bearer JSON client for one API (https only, no redirects).
+
+    A call that is safe to repeat is tried again after a network failure, a 429 or
+    a 5xx. The waits share one budget for the run, and an API that keeps giving no
+    answer is not asked again, so an outage cannot hold the run.
+    """
 
     def __init__(self, base: str, token: str, timeout: float = 30.0) -> None:
         parts = urllib.parse.urlsplit(base)
@@ -109,6 +131,7 @@ class Http:
             raise SystemExit("API URLs must be https")
         self.base, self.token, self.timeout = base.rstrip("/"), token, timeout
         self.opener = urllib.request.build_opener(_NoRedirect)
+        self.wait_left, self.unanswered = WAIT_BUDGET, 0
 
     def call(
         self,
@@ -116,6 +139,35 @@ class Http:
         path: str,
         body: Any = None,
         params: dict[str, Any] | None = None,
+        *,
+        repeatable: bool | None = None,
+    ) -> Any:
+        """``repeatable``: carrying it out twice does no harm (default: GET and PATCH)."""
+        if repeatable is None:
+            repeatable = method in ("GET", "PATCH")
+        for attempt in range(1, CALL_TRIES + 1):
+            if self.unanswered >= UNREACHABLE_LIMIT:
+                raise ApiError(0, f"{method} {path}", "not tried, the API is down")
+            try:
+                result = self._once(method, path, body, params)
+            except ApiError as exc:
+                self.unanswered = self.unanswered + 1 if exc.status == 0 else 0
+                wait = max(2.0 * attempt, exc.retry_after)
+                if (
+                    not (repeatable and exc.transient)
+                    or attempt == CALL_TRIES
+                    or wait > self.wait_left
+                ):
+                    raise
+                self.wait_left -= wait
+                time.sleep(wait)
+            else:
+                self.unanswered = 0
+                return result
+        raise AssertionError("unreachable")
+
+    def _once(
+        self, method: str, path: str, body: Any, params: dict[str, Any] | None
     ) -> Any:
         clean = {k: v for k, v in (params or {}).items() if v is not None}
         query = f"?{urllib.parse.urlencode(clean, doseq=True)}" if clean else ""
@@ -134,7 +186,15 @@ class Http:
                 raw = response.read()
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as error:
-            raise ApiError(error.code, f"{method} {path}") from None
+            raise ApiError(
+                error.code,
+                f"{method} {path}",
+                retry_after=_retry_after(error.headers),
+            ) from None
+        except (OSError, HTTPException) as error:  # URLError and timeouts are OSErrors
+            raise ApiError(
+                0, f"{method} {path}", f"no answer ({type(error).__name__})"
+            ) from None
 
 
 def _is_uuid(value: Any) -> bool:
@@ -197,7 +257,9 @@ class Notifications:
         self.http.call("PATCH", f"/v1/notification-rules/{rule_id}", fields)
 
     def queue(self, fields: dict[str, Any]) -> str:
-        return str(self.http.call("POST", "/v1/notifications", fields)["outcome"])
+        # The dedupe key makes a repeat return the stored entry.
+        answer = self.http.call("POST", "/v1/notifications", fields, repeatable=True)
+        return str(answer["outcome"])
 
     def lookup(self, key: str) -> dict[str, Any] | None:
         items = self.http.call(
@@ -259,6 +321,9 @@ class Notifications:
             "POST",
             f"/v1/notifications/{entry_id}/delivery",
             {"outcome": outcome, "channel": channel, "error": error},
+            # A lost "delivered" sends the message again next run; a repeated
+            # "failed" would use up two of the entry's attempts.
+            repeatable=outcome == "delivered",
         )
 
 
@@ -610,15 +675,21 @@ def telegram_sender(bot_token: str, chat_id: str) -> Callable[[str], None]:
             ).encode(),
             headers={"Content-Type": "application/json"},
         )
-        try:
-            with opener.open(request, timeout=20) as response:
-                response.read()
-        except (
-            urllib.error.HTTPError
-        ) as error:  # never include the URL: it carries the bot token
-            raise RuntimeError(f"telegram_http_{error.code}") from None
-        except Exception as error:  # noqa: BLE001 - messages of URL errors may carry the token
-            raise RuntimeError(f"telegram_{type(error).__name__}") from None
+        for attempt in (1, 2):
+            try:
+                with opener.open(request, timeout=20) as response:
+                    response.read()
+                return
+            except (
+                urllib.error.HTTPError
+            ) as error:  # never include the URL: it carries the bot token
+                raise RuntimeError(f"telegram_http_{error.code}") from None
+            except Exception as error:  # noqa: BLE001 - messages of URL errors may carry the token
+                # A URLError means the request never got through, so a second try cannot
+                # repeat the message. A timeout while waiting for the answer can.
+                if attempt == 2 or not isinstance(error, urllib.error.URLError):
+                    raise RuntimeError(f"telegram_{type(error).__name__}") from None
+            time.sleep(2)
 
     return send
 
@@ -723,25 +794,22 @@ def _record(
     outcome: str,
     counts: dict[str, int],
     **kw: Any,
-) -> None:
-    for attempt in range(3):  # a lost result means the entry is sent again next run
-        try:
-            notes.record(entry["id"], outcome, **kw)
-            return
-        except ApiError as exc:
-            if (
-                attempt == 2 or exc.status < 500
-            ):  # keep going: the other entries were delivered too
-                counts["errors"] += 1
-                _report_once("record_failed", exc)
-                _log(
-                    "record_failed",
-                    notification_id=entry["id"],
-                    outcome=outcome,
-                    detail=str(exc),
-                )
-                return
-            time.sleep(2 * (attempt + 1))
+) -> bool:
+    """False when the API is down (no answer, 502-504) or refuses more calls (429), also after
+    retries. A 500 can be this entry's own fault, so it does not hold back the others."""
+    try:
+        notes.record(entry["id"], outcome, **kw)
+    except ApiError as exc:  # keep going: the other entries were delivered too
+        counts["errors"] += 1
+        _report_once("record_failed", exc)
+        _log(
+            "record_failed",
+            notification_id=entry["id"],
+            outcome=outcome,
+            detail=str(exc),
+        )
+        return exc.status not in (0, 429, 502, 503, 504)
+    return True
 
 
 def deliver(
@@ -797,8 +865,11 @@ def deliver(
         counts["waiting"] += len(task_entries) - len(taken)
     batches += [([r], chunks(f"{r['title']}\n\n{r['message']}")) for r in reviews]
     clock = clock or (lambda: datetime.now(UTC))
+    reachable = True
     for entries, texts in batches:
-        if quiet(clock()):  # a long run that reaches quiet hours stops sending
+        # A long run that reaches quiet hours stops sending. So does one that cannot
+        # record results: each further message would be sent again by the next run.
+        if not reachable or quiet(clock()):
             counts["waiting"] += len(entries)
             continue
         sent = 0
@@ -821,11 +892,13 @@ def deliver(
                 )
             else:
                 for e in entries:
-                    _record(notes, e, "failed", counts, error=str(exc))
+                    if not _record(notes, e, "failed", counts, error=str(exc)):
+                        reachable = False
                 counts["failed"] += len(entries)
                 continue
         for e in entries:
-            _record(notes, e, "delivered", counts, channel="telegram")
+            if not _record(notes, e, "delivered", counts, channel="telegram"):
+                reachable = False
             meta = e.get("metadata") or {}
             if (
                 e["notification_type"] == "reminder"
