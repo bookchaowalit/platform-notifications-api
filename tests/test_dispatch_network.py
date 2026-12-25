@@ -126,7 +126,7 @@ def test_a_busy_api_cannot_hold_the_run(slept):
     assert sum(slept) <= dispatch.WAIT_BUDGET
 
 
-@pytest.mark.parametrize("status", [0, 429])
+@pytest.mark.parametrize("status", [0, 429, 502, 503, 504])
 def test_an_api_that_cannot_record_stops_new_messages(monkeypatch, status):
     """What cannot be recorded would be sent again by every later run."""
     notes = FakeNotes([])

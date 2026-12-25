@@ -795,7 +795,8 @@ def _record(
     counts: dict[str, int],
     **kw: Any,
 ) -> bool:
-    """False when the API gives no answer or refuses more calls (429), also after retries."""
+    """False when the API is down (no answer, 502-504) or refuses more calls (429), also after
+    retries. A 500 can be this entry's own fault, so it does not hold back the others."""
     try:
         notes.record(entry["id"], outcome, **kw)
     except ApiError as exc:  # keep going: the other entries were delivered too
@@ -807,7 +808,7 @@ def _record(
             outcome=outcome,
             detail=str(exc),
         )
-        return exc.status not in (0, 429)
+        return exc.status not in (0, 429, 502, 503, 504)
     return True
 
 
