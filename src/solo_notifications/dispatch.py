@@ -795,7 +795,7 @@ def _record(
     counts: dict[str, int],
     **kw: Any,
 ) -> bool:
-    """False when the API gave no answer. The client has already tried again."""
+    """False when the API gives no answer or refuses more calls (429), also after retries."""
     try:
         notes.record(entry["id"], outcome, **kw)
     except ApiError as exc:  # keep going: the other entries were delivered too
@@ -807,7 +807,7 @@ def _record(
             outcome=outcome,
             detail=str(exc),
         )
-        return exc.status != 0
+        return exc.status not in (0, 429)
     return True
 
 

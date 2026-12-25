@@ -126,7 +126,8 @@ def test_a_busy_api_cannot_hold_the_run(slept):
     assert sum(slept) <= dispatch.WAIT_BUDGET
 
 
-def test_an_unreachable_api_stops_new_messages(monkeypatch):
+@pytest.mark.parametrize("status", [0, 429])
+def test_an_api_that_cannot_record_stops_new_messages(monkeypatch, status):
     """What cannot be recorded would be sent again by every later run."""
     notes = FakeNotes([])
     for n in (1, 2, 3):
@@ -140,7 +141,7 @@ def test_an_unreachable_api_stops_new_messages(monkeypatch):
         )
 
     def lost(*_a, **_k):
-        raise dispatch.ApiError(0, "POST delivery")
+        raise dispatch.ApiError(status, "POST delivery")
 
     monkeypatch.setattr(notes, "record", lost)
     sent = []
